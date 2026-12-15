@@ -40,7 +40,7 @@ def generate_script(topic: str, category: str, fmt: str, target_minutes: float) 
     }}
     """
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
         config={"response_mime_type": "application/json"}
     )
