@@ -64,13 +64,41 @@ def download_from_release(release_id: str, work_dir: str):
     video_path = os.path.join(work_dir, "approved.mp4")
     meta = {}
     for asset in rel.get("assets", []):
-        dl = requests.get(asset["url"], headers={**GH_HEADERS, "Accept": "application/octet-stream"})
+        dl = requests.get(asset["url"], headers=GH_HEADERS, "Accept": "application/octet-stream")
         if asset["name"] == "video.mp4":
             with open(video_path, "wb") as f:
                 f.write(dl.content)
         elif asset["name"] == "meta.json":
             meta = json.loads(dl.content.decode())
     return video_path, meta
+
+def start_video_pipeline(chat_id, cat: str, fmt: str, raw_topic: str):
+    topic, target_min = parse_topic_and_minutes(raw_topic, fmt)
+
+    tg_post("sendMessage", {
+        "chat_id": chat_id,
+        "text": f"⏳ Video generation shuru!\nTopic: {topic}\nChannel: {cat.upper()} | Format: {fmt} (~{target_min:.1f} min)\n\nRender hone par preview yahan aayega..."
+    })
+
+    script_data = generate_script(topic, cat, fmt, target_min)
+    full_video_path = build_video(script_data, cat, fmt, "/tmp/build")
+    rel_id = save_to_github_release(f"draft-{int(time.time())}", full_video_path, script_data)
+    preview_path = make_telegram_preview(full_video_path)
+
+    review_kb = {"inline_keyboard": [[
+        {"text": "✅ Approve & Publish", "callback_data": f"approve:{cat}:{rel_id}"},
+        {"text": "❌ Reject", "callback_data": f"reject:{rel_id}"}
+    ]]}
+    with open(preview_path, "rb") as vf:
+        tg_post(
+            "sendVideo",
+            data={
+                "chat_id": chat_id,
+                "caption": f"🎬 Review Ready ({cat.upper()})\nTitle: {script_data['yt_title']}",
+                "reply_markup": json.dumps(review_kb)
+            },
+            files={"video": vf}
+        )
 
 def main():
     if "callback_query" in PAYLOAD:
@@ -99,8 +127,7 @@ def main():
             _, cat, fmt = data.split(":")
             tg_post("sendMessage", {
                 "chat_id": chat_id,
-                "text": f"MODE|{cat}|{fmt}\nAb is message par *Reply* karke Topic likhein (duration optional):\nExample: Purani Haveli | 5 min ya Chintu Bandar | 45 sec",
-                "parse_mode": "Markdown",
+                "text": f"MODE|{cat}|{fmt}\nAb is message par Reply karke Topic likhein:\nExample: Purani Haveli | 45 sec\n\nYa seedha likhein:\n{cat} {fmt}: Purani Haveli | 45 sec",
                 "reply_markup": json.dumps({"force_reply": True})
             })
 
@@ -135,8 +162,9 @@ def main():
         if str(msg["from"]["id"]) != ADMIN_ID:
             return
         chat_id = msg["chat"]["id"]
-        text = msg.get("text", "")
+        text = msg.get("text", "").strip()
 
+        # 1. Menu command
         if text in ("/start", "/create"):
             kb = {"inline_keyboard": [[
                 {"text": "👻 Horror Channel", "callback_data": "cat:horror"},
@@ -147,36 +175,30 @@ def main():
                 "text": "Kaunse channel ke liye video banana hai?",
                 "reply_markup": json.dumps(kb)
             })
+            return
 
-        elif "reply_to_message" in msg and msg["reply_to_message"].get("text", "").startswith("MODE|"):
-            header = msg["reply_to_message"]["text"].splitlines()[0]
+        # 2. Direct shortcut command (e.g., "horror short: Purani Haveli | 45 sec")
+        direct_match = re.match(r"^(horror|kids)\s+(short|long)\s*:\s*(.+)$", text, re.IGNORECASE)
+        if direct_match:
+            cat = direct_match.group(1).lower()
+            fmt = direct_match.group(2).lower()
+            raw_topic = direct_match.group(3).strip()
+            start_video_pipeline(chat_id, cat, fmt, raw_topic)
+            return
+
+        # 3. Reply to MODE|... message
+        reply_text = msg.get("reply_to_message", {}).get("text", "").strip()
+        if "MODE|" in reply_text:
+            header = [line for line in reply_text.splitlines() if line.startswith("MODE|")][0]
             _, cat, fmt = header.split("|")
-            topic, target_min = parse_topic_and_minutes(text, fmt)
+            start_video_pipeline(chat_id, cat.strip(), fmt.strip(), text)
+            return
 
-            tg_post("sendMessage", {
-                "chat_id": chat_id,
-                "text": f"⏳ Video generation shuru!\nTopic: {topic}\nChannel: {cat.upper()} | Format: {fmt} (~{target_min:.1f} min)\n\nRender hone par preview yahan aayega..."
-            })
-
-            script_data = generate_script(topic, cat, fmt, target_min)
-            full_video_path = build_video(script_data, cat, fmt, "/tmp/build")
-            rel_id = save_to_github_release(f"draft-{int(time.time())}", full_video_path, script_data)
-            preview_path = make_telegram_preview(full_video_path)
-
-            review_kb = {"inline_keyboard": [[
-                {"text": "✅ Approve & Publish", "callback_data": f"approve:{cat}:{rel_id}"},
-                {"text": "❌ Reject", "callback_data": f"reject:{rel_id}"}
-            ]]}
-            with open(preview_path, "rb") as vf:
-                tg_post(
-                    "sendVideo",
-                    data={
-                        "chat_id": chat_id,
-                        "caption": f"🎬 Review Ready ({cat.upper()})\nTitle: {script_data['yt_title']}",
-                        "reply_markup": json.dumps(review_kb)
-                    },
-                    files={"video": vf}
-                )
+        # 4. Helpful fallback if message format wasn't recognized
+        tg_post("sendMessage", {
+            "chat_id": chat_id,
+            "text": "Video banane ke liye /create bhejein ya seedha aise likhein:\nhorror short: Purani Haveli ka Raaz | 45 sec\nkids long: Chintu Bandar | 3 min"
+        })
 
 
 if __name__ == "__main__":
