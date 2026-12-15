@@ -18,7 +18,13 @@ TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 GH_HEADERS = {"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json"}
 
 def tg_post(method, data=None, files=None):
-    return requests.post(f"{TG_API}/{method}", data=data, files=files).json()
+    for attempt in range(3):
+        try:
+            return requests.post(f"{TG_API}/{method}", data=data, files=files, timeout=30).json()
+        except requests.exceptions.RequestException:
+            if attempt == 2:
+                raise
+            time.sleep(2)
 
 def parse_topic_and_minutes(raw_text: str, fmt: str):
     default_min = 0.8 if fmt == "short" else 3.0
