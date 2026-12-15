@@ -64,7 +64,7 @@ def download_from_release(release_id: str, work_dir: str):
     video_path = os.path.join(work_dir, "approved.mp4")
     meta = {}
     for asset in rel.get("assets", []):
-        dl = requests.get(asset["url"], headers=GH_HEADERS, "Accept": "application/octet-stream")
+        dl = requests.get(asset["url"], headers={**GH_HEADERS, "Accept": "application/octet-stream"})
         if asset["name"] == "video.mp4":
             with open(video_path, "wb") as f:
                 f.write(dl.content)
