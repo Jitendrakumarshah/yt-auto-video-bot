@@ -164,7 +164,6 @@ def main():
         chat_id = msg["chat"]["id"]
         text = msg.get("text", "").strip()
 
-        # 1. Menu command
         if text in ("/start", "/create"):
             kb = {"inline_keyboard": [[
                 {"text": "👻 Horror Channel", "callback_data": "cat:horror"},
@@ -177,7 +176,6 @@ def main():
             })
             return
 
-        # 2. Direct shortcut command (e.g., "horror short: Purani Haveli | 45 sec")
         direct_match = re.match(r"^(horror|kids)\s+(short|long)\s*:\s*(.+)$", text, re.IGNORECASE)
         if direct_match:
             cat = direct_match.group(1).lower()
@@ -186,7 +184,6 @@ def main():
             start_video_pipeline(chat_id, cat, fmt, raw_topic)
             return
 
-        # 3. Reply to MODE|... message
         reply_text = msg.get("reply_to_message", {}).get("text", "").strip()
         if "MODE|" in reply_text:
             header = [line for line in reply_text.splitlines() if line.startswith("MODE|")][0]
@@ -194,7 +191,6 @@ def main():
             start_video_pipeline(chat_id, cat.strip(), fmt.strip(), text)
             return
 
-        # 4. Helpful fallback if message format wasn't recognized
         tg_post("sendMessage", {
             "chat_id": chat_id,
             "text": "Video banane ke liye /create bhejein ya seedha aise likhein:\nhorror short: Purani Haveli ka Raaz | 45 sec\nkids long: Chintu Bandar | 3 min"
