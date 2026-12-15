@@ -1,4 +1,5 @@
 import os
+import time
 import math
 import asyncio
 import urllib.parse
@@ -7,9 +8,14 @@ import numpy as np
 import librosa
 import edge_tts
 from io import BytesIO
+from google import genai
 from PIL import Image, ImageDraw, ImageFont
 from moviepy.editor import VideoClip, AudioFileClip, CompositeAudioClip, concatenate_videoclips
 from core.audio_fx import generate_bgm
+
+_genai_client = None
+if os.environ.get("GEMINI_API_KEY"):
+    _genai_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
 async def _tts(text: str, voice: str, rate: str, out_path: str):
     communicate = edge_tts.Communicate(text, voice, rate=rate)
@@ -18,6 +24,7 @@ async def _tts(text: str, voice: str, rate: str, out_path: str):
 def _load_font(size: int):
     font_paths = [
         "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+        "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
     ]
     for fp in font_paths:
@@ -40,6 +47,48 @@ def _wrap_text(text: str, draw: ImageDraw.Draw, font, max_width: int):
     if cur:
         lines.append(cur)
     return "\n".join(lines[-2:])
+
+def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, category: str, fmt: str) -> Image.Image:
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    encoded_prompt = urllib.parse.quote(prompt[:450])
+
+    # Layer 1: Pollinations.ai with retries & image validation
+    for attempt in range(3):
+        try:
+            url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true&model=flux&seed={seed + attempt}"
+            resp = requests.get(url, headers=headers, timeout=60)
+            if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image/"):
+                return Image.open(BytesIO(resp.content)).convert("RGBA")
+        except Exception:
+            pass
+        time.sleep(3)
+
+    # Layer 2: Google Imagen 3 fallback using existing GEMINI_API_KEY
+    if _genai_client is not None:
+        try:
+            aspect_ratio = "9:16" if fmt == "short" else "16:9"
+            res = _genai_client.models.generate_images(
+                model="imagen-3.0-generate-002",
+                prompt=prompt,
+                config={"number_of_images": 1, "aspect_ratio": aspect_ratio}
+            )
+            if res.generated_images:
+                img_bytes = res.generated_images[0].image.image_bytes
+                return Image.open(BytesIO(img_bytes)).convert("RGBA")
+        except Exception:
+            pass
+
+    # Layer 3: Atmospheric gradient fallback so rendering never crashes
+    top_col = (25, 10, 35) if category == "horror" else (45, 110, 190)
+    bot_col = (5, 5, 12) if category == "horror" else (140, 200, 240)
+    arr = np.zeros((height, width, 4), dtype=np.uint8)
+    for y_idx in range(height):
+        ratio = y_idx / max(height - 1, 1)
+        arr[y_idx, :, 0] = int(top_col[0] * (1 - ratio) + bot_col[0] * ratio)
+        arr[y_idx, :, 1] = int(top_col[1] * (1 - ratio) + bot_col[1] * ratio)
+        arr[y_idx, :, 2] = int(top_col[2] * (1 - ratio) + bot_col[2] * ratio)
+        arr[y_idx, :, 3] = 255
+    return Image.fromarray(arr, mode="RGBA")
 
 def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> str:
     os.makedirs(work_dir, exist_ok=True)
@@ -68,10 +117,8 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
         amps = [float(np.max(np.abs(y[i:i+hop]))) for i in range(0, len(y), hop)]
         max_amp = max(amps) if amps and max(amps) > 0 else 1.0
 
-        encoded_prompt = urllib.parse.quote(scene["image_prompt"])
-        img_url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true&seed={idx+101}"
-        resp = requests.get(img_url, timeout=90)
-        base_img = Image.open(BytesIO(resp.content)).convert("RGBA").resize((int(width * 1.14), int(height * 1.14)))
+        raw_img = _fetch_scene_image(scene["image_prompt"], width, height, idx + 101, category, fmt)
+        base_img = raw_img.resize((int(width * 1.14), int(height * 1.14)))
 
         subtitle_text = scene.get("subtitle", scene["narration"])
 
