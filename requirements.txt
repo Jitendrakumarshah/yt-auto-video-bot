@@ -1,1 +1,10 @@
-
+requests
+google-genai
+edge-tts
+moviepy==1.0.3
+Pillow
+numpy
+librosa
+soundfile
+google-api-python-client
+google-auth-oauthlib
