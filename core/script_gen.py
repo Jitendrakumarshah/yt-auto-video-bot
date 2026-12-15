@@ -1,5 +1,6 @@
 import os
 import json
+import time
 from google import genai
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -39,9 +40,35 @@ def generate_script(topic: str, category: str, fmt: str, target_minutes: float) 
       ]
     }}
     """
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={"response_mime_type": "application/json"}
-    )
-    return json.loads(response.text)
+
+    models_to_try = [
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+    ]
+
+    response = None
+    last_err = None
+    for model_name in models_to_try:
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"}
+                )
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(5 * (attempt + 1))
+        if response is not None:
+            break
+
+    if response is None:
+        raise last_err
+
+    raw_text = response.text.strip()
+    if raw_text.startswith("```"):
+        raw_text = raw_text.strip("`").removeprefix("json").strip()
+
+    return json.loads(raw_text)
