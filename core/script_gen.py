@@ -13,13 +13,13 @@ def generate_script(topic: str, category: str, fmt: str, target_minutes: float) 
         style_guide = (
             "Tone: Spine-chilling, suspenseful Hindi horror storytelling with eerie pacing and a terrifying climax. "
             f"Visual style: Photorealistic dark cinema horror photography, hyper-detailed, cold blue-grey moonlight, eerie mist, dramatic shadows, shallow depth of field, 8k film grain, {aspect}, NO text or watermark in image. "
-            "Mark 1 or 2 peak terrifying/climax scenes as scene_type: 'jumpscare' and the rest as 'normal'."
+            "For each scene, assign 'mood' from ['suspense', 'chase', 'jumpscare', 'sad'] and 'scene_type' as 'jumpscare' for 1-2 peak terrifying scenes (especially the climax) and 'normal' for others."
         )
     else:
         style_guide = (
             "Tone: Fun, moral-based, energetic Hindi story for children. "
             f"Visual style: 3D Pixar-style colorful animated illustration, cute expressive characters, warm cinematic lighting, {aspect}, NO text or watermark in image. "
-            "Mark all scenes as scene_type: 'normal'."
+            "For each scene, assign 'mood' from ['happy', 'adventure', 'suspense', 'emotional'] and 'scene_type' as 'normal'."
         )
 
     prompt = f"""
@@ -36,9 +36,10 @@ def generate_script(topic: str, category: str, fmt: str, target_minutes: float) 
       "scenes": [
         {{
           "scene_type": "normal",
+          "mood": "suspense",
           "narration": "Voiceover text for this scene in Hindi",
           "subtitle": "Short punchy 1-2 line caption for screen",
-          "image_prompt": "Detailed English prompt for photorealistic scene matching the exact story action and visual style, no text in image"
+          "image_prompt": "Detailed English prompt for scene matching the exact story action and visual style, no text in image"
         }}
       ]
     }}
@@ -63,7 +64,7 @@ def generate_script(topic: str, category: str, fmt: str, target_minutes: float) 
                 break
             except Exception as e:
                 last_err = e
-                time.sleep(5 * (attempt + 1))
+                time.sleep(4 * (attempt + 1))
         if response is not None:
             break
 
