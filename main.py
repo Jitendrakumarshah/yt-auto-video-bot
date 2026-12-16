@@ -26,6 +26,23 @@ def tg_post(method, data=None, files=None):
                 raise
             time.sleep(2)
 
+def is_duplicate_update(update_id) -> bool:
+    if not update_id:
+        return False
+    tag = f"lock-{update_id}"
+    check = requests.get(f"https://api.github.com/repos/{GH_REPO}/git/ref/tags/{tag}", headers=GH_HEADERS)
+    if check.status_code == 200:
+        return True
+    sha_res = requests.get(f"https://api.github.com/repos/{GH_REPO}/git/ref/heads/main", headers=GH_HEADERS).json()
+    sha = sha_res.get("object", {}).get("sha")
+    if sha:
+        requests.post(
+            f"https://api.github.com/repos/{GH_REPO}/git/refs",
+            headers=GH_HEADERS,
+            json={"ref": f"refs/tags/{tag}", "sha": sha}
+        )
+    return False
+
 def parse_topic_and_minutes(raw_text: str, fmt: str):
     default_min = 0.8 if fmt == "short" else 3.0
     if "|" not in raw_text:
@@ -83,7 +100,7 @@ def start_video_pipeline(chat_id, cat: str, fmt: str, raw_topic: str):
 
     tg_post("sendMessage", {
         "chat_id": chat_id,
-        "text": f"⏳ Video generation shuru!\nTopic: {topic}\nChannel: {cat.upper()} | Format: {fmt} (~{target_min:.1f} min)\n\nRender hone par preview yahan aayega..."
+        "text": f"⏳ Professional Video generation shuru!\nTopic: {topic}\nChannel: {cat.upper()} | Format: {fmt} (~{target_min:.1f} min)\n\nRender hone par preview yahan aayega..."
     })
 
     script_data = generate_script(topic, cat, fmt, target_min)
@@ -107,6 +124,11 @@ def start_video_pipeline(chat_id, cat: str, fmt: str, raw_topic: str):
         )
 
 def main():
+    update_id = PAYLOAD.get("update_id")
+    if is_duplicate_update(update_id):
+        print(f"Skipping duplicate update_id: {update_id}")
+        return
+
     if "callback_query" in PAYLOAD:
         cq = PAYLOAD["callback_query"]
         if str(cq["from"]["id"]) != ADMIN_ID:
