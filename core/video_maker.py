@@ -2,6 +2,7 @@ import os
 import time
 import math
 import asyncio
+import subprocess
 import urllib.parse
 import requests
 import numpy as np
@@ -9,7 +10,7 @@ import librosa
 import edge_tts
 from io import BytesIO
 from google import genai
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageFilter
 from moviepy.editor import VideoClip, AudioFileClip, CompositeAudioClip, concatenate_videoclips
 from core.audio_fx import generate_bgm
 
@@ -32,6 +33,16 @@ def _load_font(size: int):
             return ImageFont.truetype(fp, size)
     return ImageFont.load_default()
 
+def _load_badge_font(size: int):
+    badge_paths = [
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]
+    for fp in badge_paths:
+        if os.path.exists(fp):
+            return ImageFont.truetype(fp, size)
+    return ImageFont.load_default()
+
 def _wrap_text(text: str, draw: ImageDraw.Draw, font, max_width: int):
     words = text.split()
     lines, cur = [], ""
@@ -48,22 +59,34 @@ def _wrap_text(text: str, draw: ImageDraw.Draw, font, max_width: int):
         lines.append(cur)
     return "\n".join(lines[-2:])
 
+def _create_vignette(width: int, height: int, strength: int = 165) -> Image.Image:
+    y, x = np.ogrid[:height, :width]
+    cx, cy = width / 2.0, height / 2.0
+    dist = np.sqrt(((x - cx) / cx) * 2 + ((y - cy) / cy) * 2)
+    alpha = np.clip((dist - 0.55) * strength, 0, 210).astype(np.uint8)
+    vig = np.zeros((height, width, 4), dtype=np.uint8)
+    vig[:, :, 3] = alpha
+    return Image.fromarray(vig, mode="RGBA")
+
 def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, category: str, fmt: str) -> Image.Image:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    encoded_prompt = urllib.parse.quote(prompt[:450])
+    encoded_prompt = urllib.parse.quote(prompt[:420])
 
-    # Layer 1: Pollinations.ai with retries & image validation
-    for attempt in range(3):
+    # Layer 1: Pollinations.ai with paced retries so every scene gets an image
+    for attempt in range(4):
+        model = "flux" if attempt < 2 else "turbo"
         try:
-            url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true&model=flux&seed={seed + attempt}"
+            url = f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){encoded_prompt}?width={width}&height={height}&nologo=true&model={model}&seed={seed + attempt * 19}"
             resp = requests.get(url, headers=headers, timeout=60)
             if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image/"):
-                return Image.open(BytesIO(resp.content)).convert("RGBA")
+                img = Image.open(BytesIO(resp.content)).convert("RGBA")
+                if img.size[0] > 200:
+                    return img
         except Exception:
             pass
-        time.sleep(3)
+        time.sleep(5 + attempt * 2)
 
-    # Layer 2: Google Imagen 3 fallback using existing GEMINI_API_KEY
+    # Layer 2: Gemini Imagen backup
     if _genai_client is not None:
         try:
             aspect_ratio = "9:16" if fmt == "short" else "16:9"
@@ -78,9 +101,9 @@ def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, category
         except Exception:
             pass
 
-    # Layer 3: Atmospheric gradient fallback so rendering never crashes
-    top_col = (25, 10, 35) if category == "horror" else (45, 110, 190)
-    bot_col = (5, 5, 12) if category == "horror" else (140, 200, 240)
+    # Layer 3: Atmospheric gradient fallback
+    top_col = (20, 22, 30) if category == "horror" else (45, 110, 190)
+    bot_col = (5, 5, 10) if category == "horror" else (140, 200, 240)
     arr = np.zeros((height, width, 4), dtype=np.uint8)
     for y_idx in range(height):
         ratio = y_idx / max(height - 1, 1)
@@ -94,72 +117,118 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
     os.makedirs(work_dir, exist_ok=True)
     width, height = (1080, 1920) if fmt == "short" else (1920, 1080)
     voice = "hi-IN-MadhurNeural" if category == "horror" else "hi-IN-SwaraNeural"
-    rate = "-8%" if category == "horror" else "+4%"
-    font = _load_font(54 if fmt == "short" else 48)
+    rate = "-4%" if (category == "horror" and fmt == "short") else ("-8%" if category == "horror" else "+5%")
+    font = _load_font(52 if fmt == "short" else 46)
+    badge_font = _load_badge_font(34 if fmt == "short" else 30)
+    vignette_overlay = _create_vignette(width, height, 180 if category == "horror" else 90)
 
     rng = np.random.default_rng(42)
-    num_particles = 45
+    num_particles = 55
     px = rng.uniform(0, width, num_particles)
     py = rng.uniform(0, height, num_particles)
-    pspeed = rng.uniform(25, 80, num_particles)
-    psize = rng.integers(3, 9, num_particles)
+    pspeed = rng.uniform(25, 85, num_particles)
+    psize = rng.integers(4, 14, num_particles)
 
     clips = []
+    jumpscare_timestamps = []
+    elapsed_time = 0.0
+    total_scenes = len(script_data["scenes"])
+
     for idx, scene in enumerate(script_data["scenes"]):
         aud_path = os.path.join(work_dir, f"aud_{idx}.mp3")
 
         asyncio.run(_tts(scene["narration"], voice, rate, aud_path))
         y, sr = librosa.load(aud_path, sr=22050)
         audio_clip = AudioFileClip(aud_path)
-        duration = audio_clip.duration + 0.25
+        duration = audio_clip.duration + 0.15
+
+        scene_type = scene.get("scene_type", "normal")
+        if category == "horror" and idx == total_scenes - 1:
+            scene_type = "jumpscare"
+
+        if scene_type == "jumpscare" and category == "horror":
+            jumpscare_timestamps.append(elapsed_time + min(1.2, duration * 0.35))
+
+        elapsed_time += duration
 
         hop = int(sr / 24)
         amps = [float(np.max(np.abs(y[i:i+hop]))) for i in range(0, len(y), hop)]
         max_amp = max(amps) if amps and max(amps) > 0 else 1.0
 
         raw_img = _fetch_scene_image(scene["image_prompt"], width, height, idx + 101, category, fmt)
-        base_img = raw_img.resize((int(width * 1.14), int(height * 1.14)))
+        if category == "horror":
+            raw_img = ImageEnhance.Contrast(raw_img).enhance(1.25)
+            raw_img = ImageEnhance.Color(raw_img).enhance(0.72)
+
+        base_img = raw_img.resize((int(width * 1.25), int(height * 1.25)))
+        time.sleep(3)
 
         subtitle_text = scene.get("subtitle", scene["narration"])
 
-        def make_frame(t, bg=base_img, dur=duration, amp_list=amps, m_amp=max_amp, sub=subtitle_text, s_idx=idx):
+        def make_frame(t, bg=base_img, dur=duration, amp_list=amps, m_amp=max_amp, sub=subtitle_text, s_idx=idx, s_type=scene_type):
             f_idx = min(int(t * 24), len(amp_list) - 1) if amp_list else 0
             loudness = (amp_list[f_idx] / m_amp) if amp_list else 0.0
-
             progress = t / max(dur, 0.1)
-            direction = 1 if s_idx % 2 == 0 else -1
-            pan_x = int(-width * 0.07 + direction * (width * 0.05) * progress)
-            pan_y = int(-height * 0.07 + math.sin(progress * math.pi) * 20)
 
-            if category == "horror" and loudness > 0.78:
-                pan_x += int(np.random.randint(-10, 10))
-                pan_y += int(np.random.randint(-10, 10))
+            if category == "horror" and s_type == "jumpscare" and 0.25 <= progress <= 0.75:
+                lunge_progress = (progress - 0.25) / 0.50
+                zoom = 1.0 + 0.24 * math.sin(lunge_progress * math.pi)
+                zw, zh = int(bg.width * zoom), int(bg.height * zoom)
+                frame_bg = bg.resize((zw, zh), Image.Resampling.BILINEAR)
+                pan_x = -(zw - width) // 2 + int(np.random.randint(-26, 27))
+                pan_y = -(zh - height) // 2 + int(np.random.randint(-26, 27))
+            else:
+                frame_bg = bg
+                direction = 1 if s_idx % 2 == 0 else -1
+                pan_x = int(-width * 0.12 + direction * (width * 0.07) * progress)
+                pan_y = int(-height * 0.12 + math.sin(progress * math.pi) * 24)
+                if category == "horror" and loudness > 0.78:
+                    pan_x += int(np.random.randint(-12, 13))
+                    pan_y += int(np.random.randint(-12, 13))
 
             canvas = Image.new("RGBA", (width, height), (0, 0, 0, 255))
-            canvas.paste(bg, (pan_x, pan_y))
+            canvas.paste(frame_bg, (pan_x, pan_y))
+            canvas = Image.alpha_composite(canvas, vignette_overlay)
             draw = ImageDraw.Draw(canvas, "RGBA")
 
-            p_color = (200, 210, 220, 75) if category == "horror" else (255, 245, 150, 140)
+            p_color = (215, 225, 235, 55) if category == "horror" else (255, 245, 150, 140)
             for i in range(num_particles):
-                cur_x = int((px[i] + math.sin(t * 1.5 + i) * 25) % width)
+                cur_x = int((px[i] + math.sin(t * 1.4 + i) * 30) % width)
                 cur_y = int((py[i] - t * pspeed[i]) % height)
                 r = int(psize[i])
                 draw.ellipse([cur_x - r, cur_y - r, cur_x + r, cur_y + r], fill=p_color)
 
-            if category == "horror" and (int(t * 12) % 19 == 0):
-                draw.rectangle([0, 0, width, height], fill=(0, 0, 0, 65))
+            if category == "horror":
+                if s_type == "jumpscare" and 0.28 <= progress <= 0.65 and (int(t * 24) % 3 == 0):
+                    draw.rectangle([0, 0, width, height], fill=(160, 0, 0, 85))
+                elif int(t * 12) % 19 == 0:
+                    draw.rectangle([0, 0, width, height], fill=(0, 0, 0, 75))
 
             wrapped = _wrap_text(sub, draw, font, int(width * 0.86))
             bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, align="center")
             tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
             tx = (width - tw) // 2
-            ty = int(height * 0.80) - th // 2
+            ty = int(height * 0.77) - th // 2
 
-            pad = 22
-            box_bg = (15, 0, 0, 185) if category == "horror" else (20, 30, 70, 185)
-            txt_color = (255, 235, 235, 255) if category == "horror" else (255, 230, 80, 255)
-            draw.rounded_rectangle([tx - pad, ty - pad, tx + tw + pad, ty + th + pad], radius=18, fill=box_bg)
+            pad = 20
+            box_bg = (10, 10, 15, 195) if category == "horror" else (20, 30, 70, 185)
+            txt_color = (245, 245, 250, 255) if category == "horror" else (255, 230, 80, 255)
+            draw.rounded_rectangle([tx - pad, ty - pad, tx + tw + pad, ty + th + pad], radius=16, fill=box_bg)
             draw.multiline_text((tx, ty), wrapped, font=font, fill=txt_color, align="center")
+
+            if category == "horror":
+                badge_text = "HORROR"
+                bb = draw.textbbox((0, 0), badge_text, font=badge_font)
+                bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+                bx = (width - bw) // 2
+                by = int(height * 0.89)
+                draw.rounded_rectangle([bx - 24, by - 10, bx + bw + 24, by + bh + 14], radius=14, fill=(245, 245, 245, 235))
+                draw.text((bx, by), badge_text, font=badge_font, fill=(15, 15, 20, 255))
+
+            # Smooth 0.35s fade-in at scene start
+            if t < 0.35:
+                fade_alpha = int((1.0 - (t / 0.35)) * 220)
+                draw.rectangle([0, 0, width, height], fill=(0, 0, 0, fade_alpha))
 
             return np.array(canvas.convert("RGB"))
 
@@ -169,11 +238,23 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
     full_video = concatenate_videoclips(clips, method="compose")
 
     bgm_path = os.path.join(work_dir, "bgm.wav")
-    generate_bgm(bgm_path, full_video.duration, category)
+    generate_bgm(bgm_path, full_video.duration, category, jumpscare_timestamps)
     bgm_clip = AudioFileClip(bgm_path)
     mixed_audio = CompositeAudioClip([full_video.audio, bgm_clip])
     full_video = full_video.set_audio(mixed_audio)
 
+    raw_output = os.path.join(work_dir, "raw_video.mp4")
     output_path = os.path.join(work_dir, "final_video.mp4")
-    full_video.write_videofile(output_path, fps=24, codec="libx264", audio_codec="aac", threads=4, logger=None)
-    return output_path
+    full_video.write_videofile(raw_output, fps=24, codec="libx264", audio_codec="aac", threads=4, logger=None)
+
+    if fmt == "short" and full_video.duration > 58.5:
+        speed = full_video.duration / 57.5
+        subprocess.run([
+            "ffmpeg", "-y", "-i", raw_output,
+            "-filter_complex", f"[0:v]setpts={1.0/speed:.4f}*PTS[v];[0:a]atempo={min(speed, 1.5):.4f}[a]",
+            "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "fast", "-c:a", "aac", output_path
+        ], check=True)
+        return output_path
+
+    return raw_output
