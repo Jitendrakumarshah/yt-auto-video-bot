@@ -30,9 +30,10 @@ jobs:
         if: github.event_name == 'repository_dispatch'
         run: pip install -r requirements.txt
 
-      - name: Run Bot
+        name: Run Bot
         if: github.event_name == 'repository_dispatch'
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
