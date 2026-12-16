@@ -13,9 +13,37 @@ from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageOps
 from moviepy.editor import VideoClip, AudioFileClip, CompositeAudioClip, concatenate_videoclips
 from core.audio_fx import generate_bgm
 
-async def _tts(text: str, voice: str, rate: str, out_path: str):
+async def _edge_tts_once(text: str, voice: str, rate: str, out_path: str):
     communicate = edge_tts.Communicate(text, voice, rate=rate)
     await communicate.save(out_path)
+
+def _generate_tts_audio(text: str, voice: str, rate: str, out_path: str):
+    voices_to_try = [voice, "hi-IN-SwaraNeural" if voice == "hi-IN-MadhurNeural" else "hi-IN-MadhurNeural"]
+    last_err = None
+
+    for v in voices_to_try:
+        for attempt in range(3):
+            try:
+                asyncio.run(_edge_tts_once(text, v, rate, out_path))
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+                    return
+            except Exception as e:
+                last_err = e
+                print(f"Edge-TTS ({v}) attempt {attempt+1} failed: {e}")
+                time.sleep(2 + attempt * 2)
+
+    # Backup Layer: gTTS (Google Hindi TTS) if Edge-TTS datacenter IP is temporarily throttled
+    try:
+        from gtts import gTTS
+        tts = gTTS(text=text, lang="hi", slow=False)
+        tts.save(out_path)
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+            print("Audio generated via gTTS fallback")
+            return
+    except Exception as g_err:
+        print(f"gTTS fallback failed: {g_err}")
+
+    raise RuntimeError(f"All TTS providers failed: {last_err}")
 
 def _load_font(size: int):
     font_paths = [
@@ -65,7 +93,6 @@ def _create_vignette(width: int, height: int, strength: int = 165) -> Image.Imag
 
 def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, prev_img=None) -> Image.Image:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    # Keep prompt concise so URL never exceeds server length limits
     clean_prompt = urllib.parse.quote(prompt[:280])
 
     attempts = [
@@ -86,10 +113,8 @@ def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, prev_img
                     return img.resize((width, height), Image.Resampling.LANCZOS)
         except Exception as e:
             print(f"Attempt {idx+1} failed: {e}")
-        # Wait between attempts so Pollinations rate-limit clears
         time.sleep(6 + idx * 2)
 
-    # Smart fallback: mirror & dramatic crop of previous scene image (never black screen)
     if prev_img is not None:
         print("Reusing mirrored/cropped previous scene image")
         mirrored = ImageOps.mirror(prev_img)
@@ -124,7 +149,7 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
     for idx, scene in enumerate(script_data["scenes"]):
         aud_path = os.path.join(work_dir, f"aud_{idx}.mp3")
 
-        asyncio.run(_tts(scene["narration"], voice, rate, aud_path))
+        _generate_tts_audio(scene["narration"], voice, rate, aud_path)
         y, sr = librosa.load(aud_path, sr=22050)
         audio_clip = AudioFileClip(aud_path)
         duration = audio_clip.duration + 0.15
@@ -150,7 +175,7 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
             raw_img = ImageEnhance.Color(raw_img).enhance(0.80)
 
         base_img = raw_img.resize((int(width * 1.25), int(height * 1.25)))
-        time.sleep(5)  # Polite gap between scenes for Pollinations free API
+        time.sleep(5)
 
         subtitle_text = scene.get("subtitle", scene["narration"])
 
