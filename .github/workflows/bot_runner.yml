@@ -3,6 +3,8 @@ name: YouTube Auto Video Bot
 on:
   repository_dispatch:
     types: [telegram_webhook]
+  schedule:
+    - cron: "0 */6 * * *"
 
 permissions:
   contents: write
