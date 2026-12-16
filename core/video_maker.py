@@ -10,7 +10,8 @@ import librosa
 import edge_tts
 from io import BytesIO
 from google import genai
-from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageFilter
+from google.genai import types
+from PIL import Image, ImageDraw, ImageFont, ImageEnhance
 from moviepy.editor import VideoClip, AudioFileClip, CompositeAudioClip, concatenate_videoclips
 from core.audio_fx import generate_bgm
 
@@ -69,49 +70,70 @@ def _create_vignette(width: int, height: int, strength: int = 165) -> Image.Imag
     return Image.fromarray(vig, mode="RGBA")
 
 def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, category: str, fmt: str) -> Image.Image:
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    encoded_prompt = urllib.parse.quote(prompt[:420])
+    aspect_ratio = "9:16" if fmt == "short" else "16:9"
 
-    # Layer 1: Pollinations.ai with paced retries so every scene gets an image
-    for attempt in range(4):
-        model = "flux" if attempt < 2 else "turbo"
+    # Layer 1: Gemini Native Image Generation (uses existing GEMINI_API_KEY)
+    if _genai_client is not None:
+        gemini_img_models = [
+            "gemini-2.5-flash-image",
+            "gemini-2.0-flash-exp-image-generation",
+        ]
+        for g_model in gemini_img_models:
+            try:
+                res = _genai_client.models.generate_content(
+                    model=g_model,
+                    contents=f"Generate a cinematic vertical {aspect_ratio} illustration: {prompt}",
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE"],
+                        image_config=types.ImageConfig(aspect_ratio=aspect_ratio)
+                    )
+                )
+                for candidate in getattr(res, "candidates", []) or []:
+                    for part in getattr(candidate.content, "parts", []) or []:
+                        if getattr(part, "inline_data", None) and part.inline_data.data:
+                            img = Image.open(BytesIO(part.inline_data.data)).convert("RGBA")
+                            if img.size[0] > 200:
+                                print(f"Scene image generated via {g_model}")
+                                return img
+            except Exception as e:
+                print(f"{g_model} failed: {e}")
+
+        # Layer 2: Imagen 3 / Imagen 4 fallback
+        for im_model in ["imagen-3.0-generate-002", "imagen-4.0-generate-001"]:
+            try:
+                res = _genai_client.models.generate_images(
+                    model=im_model,
+                    prompt=prompt,
+                    config={"number_of_images": 1, "aspect_ratio": aspect_ratio}
+                )
+                if res.generated_images:
+                    img_bytes = res.generated_images[0].image.image_bytes
+                    print(f"Scene image generated via {im_model}")
+                    return Image.open(BytesIO(img_bytes)).convert("RGBA")
+            except Exception as e:
+                print(f"{im_model} failed: {e}")
+
+    # Layer 3: Pollinations.ai (image.pollinations.ai & gen.pollinations.ai)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    encoded_prompt = urllib.parse.quote(prompt[:400])
+    endpoints = [
+        f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true&model=flux&seed={seed}",
+        f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true&model=turbo&seed={seed+7}",
+        f"https://gen.pollinations.ai/image/{encoded_prompt}?width={width}&height={height}&nologo=true&seed={seed+13}",
+    ]
+    for url in endpoints:
         try:
-            url = f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){encoded_prompt}?width={width}&height={height}&nologo=true&model={model}&seed={seed + attempt * 19}"
             resp = requests.get(url, headers=headers, timeout=60)
             if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image/"):
                 img = Image.open(BytesIO(resp.content)).convert("RGBA")
                 if img.size[0] > 200:
+                    print("Scene image generated via Pollinations")
                     return img
-        except Exception:
-            pass
-        time.sleep(5 + attempt * 2)
+        except Exception as e:
+            print(f"Pollinations failed: {e}")
+        time.sleep(3)
 
-    # Layer 2: Gemini Imagen backup
-    if _genai_client is not None:
-        try:
-            aspect_ratio = "9:16" if fmt == "short" else "16:9"
-            res = _genai_client.models.generate_images(
-                model="imagen-3.0-generate-002",
-                prompt=prompt,
-                config={"number_of_images": 1, "aspect_ratio": aspect_ratio}
-            )
-            if res.generated_images:
-                img_bytes = res.generated_images[0].image.image_bytes
-                return Image.open(BytesIO(img_bytes)).convert("RGBA")
-        except Exception:
-            pass
-
-    # Layer 3: Atmospheric gradient fallback
-    top_col = (20, 22, 30) if category == "horror" else (45, 110, 190)
-    bot_col = (5, 5, 10) if category == "horror" else (140, 200, 240)
-    arr = np.zeros((height, width, 4), dtype=np.uint8)
-    for y_idx in range(height):
-        ratio = y_idx / max(height - 1, 1)
-        arr[y_idx, :, 0] = int(top_col[0] * (1 - ratio) + bot_col[0] * ratio)
-        arr[y_idx, :, 1] = int(top_col[1] * (1 - ratio) + bot_col[1] * ratio)
-        arr[y_idx, :, 2] = int(top_col[2] * (1 - ratio) + bot_col[2] * ratio)
-        arr[y_idx, :, 3] = 255
-    return Image.fromarray(arr, mode="RGBA")
+    raise RuntimeError(f"All image generators failed for prompt: {prompt[:80]}")
 
 def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> str:
     os.makedirs(work_dir, exist_ok=True)
@@ -120,14 +142,14 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
     rate = "-4%" if (category == "horror" and fmt == "short") else ("-8%" if category == "horror" else "+5%")
     font = _load_font(52 if fmt == "short" else 46)
     badge_font = _load_badge_font(34 if fmt == "short" else 30)
-    vignette_overlay = _create_vignette(width, height, 180 if category == "horror" else 90)
+    vignette_overlay = _create_vignette(width, height, 175 if category == "horror" else 85)
 
     rng = np.random.default_rng(42)
-    num_particles = 55
+    num_particles = 32
     px = rng.uniform(0, width, num_particles)
     py = rng.uniform(0, height, num_particles)
-    pspeed = rng.uniform(25, 85, num_particles)
-    psize = rng.integers(4, 14, num_particles)
+    pspeed = rng.uniform(20, 65, num_particles)
+    psize = rng.integers(3, 8, num_particles)
 
     clips = []
     jumpscare_timestamps = []
@@ -157,11 +179,11 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
 
         raw_img = _fetch_scene_image(scene["image_prompt"], width, height, idx + 101, category, fmt)
         if category == "horror":
-            raw_img = ImageEnhance.Contrast(raw_img).enhance(1.25)
-            raw_img = ImageEnhance.Color(raw_img).enhance(0.72)
+            raw_img = ImageEnhance.Contrast(raw_img).enhance(1.20)
+            raw_img = ImageEnhance.Color(raw_img).enhance(0.80)
 
         base_img = raw_img.resize((int(width * 1.25), int(height * 1.25)))
-        time.sleep(3)
+        time.sleep(2)
 
         subtitle_text = scene.get("subtitle", scene["narration"])
 
@@ -191,7 +213,7 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
             canvas = Image.alpha_composite(canvas, vignette_overlay)
             draw = ImageDraw.Draw(canvas, "RGBA")
 
-            p_color = (215, 225, 235, 55) if category == "horror" else (255, 245, 150, 140)
+            p_color = (215, 225, 235, 45) if category == "horror" else (255, 245, 150, 120)
             for i in range(num_particles):
                 cur_x = int((px[i] + math.sin(t * 1.4 + i) * 30) % width)
                 cur_y = int((py[i] - t * pspeed[i]) % height)
@@ -200,9 +222,9 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
 
             if category == "horror":
                 if s_type == "jumpscare" and 0.28 <= progress <= 0.65 and (int(t * 24) % 3 == 0):
-                    draw.rectangle([0, 0, width, height], fill=(160, 0, 0, 85))
+                    draw.rectangle([0, 0, width, height], fill=(160, 0, 0, 80))
                 elif int(t * 12) % 19 == 0:
-                    draw.rectangle([0, 0, width, height], fill=(0, 0, 0, 75))
+                    draw.rectangle([0, 0, width, height], fill=(0, 0, 0, 65))
 
             wrapped = _wrap_text(sub, draw, font, int(width * 0.86))
             bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, align="center")
@@ -225,7 +247,6 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
                 draw.rounded_rectangle([bx - 24, by - 10, bx + bw + 24, by + bh + 14], radius=14, fill=(245, 245, 245, 235))
                 draw.text((bx, by), badge_text, font=badge_font, fill=(15, 15, 20, 255))
 
-            # Smooth 0.35s fade-in at scene start
             if t < 0.35:
                 fade_alpha = int((1.0 - (t / 0.35)) * 220)
                 draw.rectangle([0, 0, width, height], fill=(0, 0, 0, fade_alpha))
