@@ -9,15 +9,9 @@ import numpy as np
 import librosa
 import edge_tts
 from io import BytesIO
-from google import genai
-from google.genai import types
-from PIL import Image, ImageDraw, ImageFont, ImageEnhance
+from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageOps
 from moviepy.editor import VideoClip, AudioFileClip, CompositeAudioClip, concatenate_videoclips
 from core.audio_fx import generate_bgm
-
-_genai_client = None
-if os.environ.get("GEMINI_API_KEY"):
-    _genai_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
 async def _tts(text: str, voice: str, rate: str, out_path: str):
     communicate = edge_tts.Communicate(text, voice, rate=rate)
@@ -69,71 +63,41 @@ def _create_vignette(width: int, height: int, strength: int = 165) -> Image.Imag
     vig[:, :, 3] = alpha
     return Image.fromarray(vig, mode="RGBA")
 
-def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, category: str, fmt: str) -> Image.Image:
-    aspect_ratio = "9:16" if fmt == "short" else "16:9"
-
-    # Layer 1: Gemini Native Image Generation (uses existing GEMINI_API_KEY)
-    if _genai_client is not None:
-        gemini_img_models = [
-            "gemini-2.5-flash-image",
-            "gemini-2.0-flash-exp-image-generation",
-        ]
-        for g_model in gemini_img_models:
-            try:
-                res = _genai_client.models.generate_content(
-                    model=g_model,
-                    contents=f"Generate a cinematic vertical {aspect_ratio} illustration: {prompt}",
-                    config=types.GenerateContentConfig(
-                        response_modalities=["IMAGE"],
-                        image_config=types.ImageConfig(aspect_ratio=aspect_ratio)
-                    )
-                )
-                for candidate in getattr(res, "candidates", []) or []:
-                    for part in getattr(candidate.content, "parts", []) or []:
-                        if getattr(part, "inline_data", None) and part.inline_data.data:
-                            img = Image.open(BytesIO(part.inline_data.data)).convert("RGBA")
-                            if img.size[0] > 200:
-                                print(f"Scene image generated via {g_model}")
-                                return img
-            except Exception as e:
-                print(f"{g_model} failed: {e}")
-
-        # Layer 2: Imagen 3 / Imagen 4 fallback
-        for im_model in ["imagen-3.0-generate-002", "imagen-4.0-generate-001"]:
-            try:
-                res = _genai_client.models.generate_images(
-                    model=im_model,
-                    prompt=prompt,
-                    config={"number_of_images": 1, "aspect_ratio": aspect_ratio}
-                )
-                if res.generated_images:
-                    img_bytes = res.generated_images[0].image.image_bytes
-                    print(f"Scene image generated via {im_model}")
-                    return Image.open(BytesIO(img_bytes)).convert("RGBA")
-            except Exception as e:
-                print(f"{im_model} failed: {e}")
-
-    # Layer 3: Pollinations.ai (image.pollinations.ai & gen.pollinations.ai)
+def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, prev_img=None) -> Image.Image:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    encoded_prompt = urllib.parse.quote(prompt[:400])
-    endpoints = [
-        f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true&model=flux&seed={seed}",
-        f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true&model=turbo&seed={seed+7}",
-        f"https://gen.pollinations.ai/image/{encoded_prompt}?width={width}&height={height}&nologo=true&seed={seed+13}",
+    # Keep prompt concise so URL never exceeds server length limits
+    clean_prompt = urllib.parse.quote(prompt[:280])
+
+    attempts = [
+        f"https://image.pollinations.ai/prompt/{clean_prompt}?width={width}&height={height}&nologo=true&model=flux&seed={seed}",
+        f"https://image.pollinations.ai/prompt/{clean_prompt}?width={width}&height={height}&nologo=true&model=turbo&seed={seed+11}",
+        f"https://image.pollinations.ai/prompt/{clean_prompt}?width={width}&height={height}&nologo=true&seed={seed+23}",
+        f"https://image.pollinations.ai/prompt/{clean_prompt}?width=768&height=1344&nologo=true&model=flux&seed={seed+37}",
+        f"https://image.pollinations.ai/prompt/{clean_prompt}?width=768&height=1344&nologo=true&model=turbo&seed={seed+53}",
     ]
-    for url in endpoints:
+
+    for idx, url in enumerate(attempts):
         try:
-            resp = requests.get(url, headers=headers, timeout=60)
+            resp = requests.get(url, headers=headers, timeout=90)
             if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image/"):
                 img = Image.open(BytesIO(resp.content)).convert("RGBA")
                 if img.size[0] > 200:
-                    print("Scene image generated via Pollinations")
-                    return img
+                    print(f"Scene image generated on attempt {idx+1}")
+                    return img.resize((width, height), Image.Resampling.LANCZOS)
         except Exception as e:
-            print(f"Pollinations failed: {e}")
-        time.sleep(3)
+            print(f"Attempt {idx+1} failed: {e}")
+        # Wait between attempts so Pollinations rate-limit clears
+        time.sleep(6 + idx * 2)
 
-    raise RuntimeError(f"All image generators failed for prompt: {prompt[:80]}")
+    # Smart fallback: mirror & dramatic crop of previous scene image (never black screen)
+    if prev_img is not None:
+        print("Reusing mirrored/cropped previous scene image")
+        mirrored = ImageOps.mirror(prev_img)
+        w, h = mirrored.size
+        cropped = mirrored.crop((int(w * 0.08), int(h * 0.08), int(w * 0.92), int(h * 0.92)))
+        return cropped.resize((width, height), Image.Resampling.LANCZOS)
+
+    raise RuntimeError(f"Could not generate initial scene image for prompt: {prompt[:80]}")
 
 def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> str:
     os.makedirs(work_dir, exist_ok=True)
@@ -155,6 +119,7 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
     jumpscare_timestamps = []
     elapsed_time = 0.0
     total_scenes = len(script_data["scenes"])
+    last_good_img = None
 
     for idx, scene in enumerate(script_data["scenes"]):
         aud_path = os.path.join(work_dir, f"aud_{idx}.mp3")
@@ -177,13 +142,15 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
         amps = [float(np.max(np.abs(y[i:i+hop]))) for i in range(0, len(y), hop)]
         max_amp = max(amps) if amps and max(amps) > 0 else 1.0
 
-        raw_img = _fetch_scene_image(scene["image_prompt"], width, height, idx + 101, category, fmt)
+        raw_img = _fetch_scene_image(scene["image_prompt"], width, height, idx + 101, prev_img=last_good_img)
+        last_good_img = raw_img.copy()
+
         if category == "horror":
             raw_img = ImageEnhance.Contrast(raw_img).enhance(1.20)
             raw_img = ImageEnhance.Color(raw_img).enhance(0.80)
 
         base_img = raw_img.resize((int(width * 1.25), int(height * 1.25)))
-        time.sleep(2)
+        time.sleep(5)  # Polite gap between scenes for Pollinations free API
 
         subtitle_text = scene.get("subtitle", scene["narration"])
 
