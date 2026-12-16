@@ -1,4 +1,5 @@
 import os
+import glob
 import time
 import math
 import asyncio
@@ -32,7 +33,6 @@ def _generate_tts_audio(text: str, voice: str, rate: str, out_path: str):
                 print(f"Edge-TTS ({v}) attempt {attempt+1} failed: {e}")
                 time.sleep(2 + attempt * 2)
 
-    # Backup Layer: gTTS (Google Hindi TTS) if Edge-TTS datacenter IP is temporarily throttled
     try:
         from gtts import gTTS
         tts = gTTS(text=text, lang="hi", slow=False)
@@ -46,14 +46,35 @@ def _generate_tts_audio(text: str, voice: str, rate: str, out_path: str):
     raise RuntimeError(f"All TTS providers failed: {last_err}")
 
 def _load_font(size: int):
-    font_paths = [
+    candidates = [
         "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
         "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
+        "/usr/share/fonts/truetype/Gargi/Gargi.ttf",
     ]
-    for fp in font_paths:
+    candidates.extend(glob.glob("/usr/share/fonts/*/*Devanagari.ttf", recursive=True))
+    candidates.extend(glob.glob("/usr/share/fonts/*/*Lohit.ttf", recursive=True))
+
+    for fp in candidates:
         if os.path.exists(fp):
             return ImageFont.truetype(fp, size)
+
+    os.makedirs("/tmp/fonts", exist_ok=True)
+    dl_font = "/tmp/fonts/NotoSansDevanagari-Bold.ttf"
+    if not os.path.exists(dl_font):
+        try:
+            r = requests.get(
+                "[https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Bold.ttf](https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Bold.ttf)",
+                timeout=30
+            )
+            if r.status_code == 200 and len(r.content) > 10000:
+                with open(dl_font, "wb") as f:
+                    f.write(r.content)
+        except Exception as e:
+            print(f"Font download failed: {e}")
+    if os.path.exists(dl_font):
+        return ImageFont.truetype(dl_font, size)
+
     return ImageFont.load_default()
 
 def _load_badge_font(size: int):
@@ -93,14 +114,13 @@ def _create_vignette(width: int, height: int, strength: int = 165) -> Image.Imag
 
 def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, prev_img=None) -> Image.Image:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    clean_prompt = urllib.parse.quote(prompt[:280])
+    clean_prompt = urllib.parse.quote(prompt[:260])
 
     attempts = [
-        f"https://image.pollinations.ai/prompt/{clean_prompt}?width={width}&height={height}&nologo=true&model=flux&seed={seed}",
-        f"https://image.pollinations.ai/prompt/{clean_prompt}?width={width}&height={height}&nologo=true&model=turbo&seed={seed+11}",
-        f"https://image.pollinations.ai/prompt/{clean_prompt}?width={width}&height={height}&nologo=true&seed={seed+23}",
-        f"https://image.pollinations.ai/prompt/{clean_prompt}?width=768&height=1344&nologo=true&model=flux&seed={seed+37}",
-        f"https://image.pollinations.ai/prompt/{clean_prompt}?width=768&height=1344&nologo=true&model=turbo&seed={seed+53}",
+        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){clean_prompt}?width=768&height=1344&nologo=true&model=flux&seed={seed}",
+        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){clean_prompt}?width=768&height=1344&nologo=true&model=turbo&seed={seed+17}",
+        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){clean_prompt}?width=768&height=1344&nologo=true&seed={seed+31}",
+        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){clean_prompt}?width={width}&height={height}&nologo=true&model=flux&seed={seed+47}",
     ]
 
     for idx, url in enumerate(attempts):
@@ -109,17 +129,15 @@ def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, prev_img
             if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image/"):
                 img = Image.open(BytesIO(resp.content)).convert("RGBA")
                 if img.size[0] > 200:
-                    print(f"Scene image generated on attempt {idx+1}")
                     return img.resize((width, height), Image.Resampling.LANCZOS)
         except Exception as e:
-            print(f"Attempt {idx+1} failed: {e}")
+            print(f"Image attempt {idx+1} failed: {e}")
         time.sleep(6 + idx * 2)
 
     if prev_img is not None:
-        print("Reusing mirrored/cropped previous scene image")
         mirrored = ImageOps.mirror(prev_img)
         w, h = mirrored.size
-        cropped = mirrored.crop((int(w * 0.08), int(h * 0.08), int(w * 0.92), int(h * 0.92)))
+        cropped = mirrored.crop((int(w * 0.12), int(h * 0.12), int(w * 0.88), int(h * 0.88)))
         return cropped.resize((width, height), Image.Resampling.LANCZOS)
 
     raise RuntimeError(f"Could not generate initial scene image for prompt: {prompt[:80]}")
@@ -129,19 +147,19 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
     width, height = (1080, 1920) if fmt == "short" else (1920, 1080)
     voice = "hi-IN-MadhurNeural" if category == "horror" else "hi-IN-SwaraNeural"
     rate = "-4%" if (category == "horror" and fmt == "short") else ("-8%" if category == "horror" else "+5%")
-    font = _load_font(52 if fmt == "short" else 46)
+    font = _load_font(50 if fmt == "short" else 44)
     badge_font = _load_badge_font(34 if fmt == "short" else 30)
     vignette_overlay = _create_vignette(width, height, 175 if category == "horror" else 85)
 
     rng = np.random.default_rng(42)
-    num_particles = 32
+    num_particles = 28
     px = rng.uniform(0, width, num_particles)
     py = rng.uniform(0, height, num_particles)
     pspeed = rng.uniform(20, 65, num_particles)
-    psize = rng.integers(3, 8, num_particles)
+    psize = rng.integers(3, 7, num_particles)
 
     clips = []
-    jumpscare_timestamps = []
+    scene_timeline = []
     elapsed_time = 0.0
     total_scenes = len(script_data["scenes"])
     last_good_img = None
@@ -155,12 +173,16 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
         duration = audio_clip.duration + 0.15
 
         scene_type = scene.get("scene_type", "normal")
+        mood = scene.get("mood", "suspense" if category == "horror" else "happy")
         if category == "horror" and idx == total_scenes - 1:
             scene_type = "jumpscare"
 
-        if scene_type == "jumpscare" and category == "horror":
-            jumpscare_timestamps.append(elapsed_time + min(1.2, duration * 0.35))
-
+        scene_timeline.append({
+            "start": elapsed_time,
+            "end": elapsed_time + duration,
+            "mood": mood,
+            "scene_type": scene_type
+        })
         elapsed_time += duration
 
         hop = int(sr / 24)
@@ -189,23 +211,23 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
                 zoom = 1.0 + 0.24 * math.sin(lunge_progress * math.pi)
                 zw, zh = int(bg.width * zoom), int(bg.height * zoom)
                 frame_bg = bg.resize((zw, zh), Image.Resampling.BILINEAR)
-                pan_x = -(zw - width) // 2 + int(np.random.randint(-26, 27))
-                pan_y = -(zh - height) // 2 + int(np.random.randint(-26, 27))
+                pan_x = -(zw - width) // 2 + int(np.random.randint(-24, 25))
+                pan_y = -(zh - height) // 2 + int(np.random.randint(-24, 25))
             else:
                 frame_bg = bg
                 direction = 1 if s_idx % 2 == 0 else -1
                 pan_x = int(-width * 0.12 + direction * (width * 0.07) * progress)
                 pan_y = int(-height * 0.12 + math.sin(progress * math.pi) * 24)
                 if category == "horror" and loudness > 0.78:
-                    pan_x += int(np.random.randint(-12, 13))
-                    pan_y += int(np.random.randint(-12, 13))
+                    pan_x += int(np.random.randint(-10, 11))
+                    pan_y += int(np.random.randint(-10, 11))
 
             canvas = Image.new("RGBA", (width, height), (0, 0, 0, 255))
             canvas.paste(frame_bg, (pan_x, pan_y))
             canvas = Image.alpha_composite(canvas, vignette_overlay)
             draw = ImageDraw.Draw(canvas, "RGBA")
 
-            p_color = (215, 225, 235, 45) if category == "horror" else (255, 245, 150, 120)
+            p_color = (215, 225, 235, 42) if category == "horror" else (255, 245, 150, 120)
             for i in range(num_particles):
                 cur_x = int((px[i] + math.sin(t * 1.4 + i) * 30) % width)
                 cur_y = int((py[i] - t * pspeed[i]) % height)
@@ -213,10 +235,10 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
                 draw.ellipse([cur_x - r, cur_y - r, cur_x + r, cur_y + r], fill=p_color)
 
             if category == "horror":
-                if s_type == "jumpscare" and 0.28 <= progress <= 0.65 and (int(t * 24) % 3 == 0):
-                    draw.rectangle([0, 0, width, height], fill=(160, 0, 0, 80))
-                elif int(t * 12) % 19 == 0:
-                    draw.rectangle([0, 0, width, height], fill=(0, 0, 0, 65))
+                if s_type == "jumpscare" and 0.30 <= progress <= 0.60 and (int(t * 24) % 4 == 0):
+                    draw.rectangle([0, 0, width, height], fill=(150, 0, 0, 42))
+                elif int(t * 12) % 23 == 0:
+                    draw.rectangle([0, 0, width, height], fill=(0, 0, 0, 55))
 
             wrapped = _wrap_text(sub, draw, font, int(width * 0.86))
             bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, align="center")
@@ -251,7 +273,7 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
     full_video = concatenate_videoclips(clips, method="compose")
 
     bgm_path = os.path.join(work_dir, "bgm.wav")
-    generate_bgm(bgm_path, full_video.duration, category, jumpscare_timestamps)
+    generate_bgm(bgm_path, full_video.duration, category, scene_timeline)
     bgm_clip = AudioFileClip(bgm_path)
     mixed_audio = CompositeAudioClip([full_video.audio, bgm_clip])
     full_video = full_video.set_audio(mixed_audio)
