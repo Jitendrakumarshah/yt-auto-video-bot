@@ -14,12 +14,17 @@ from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageOps
 from moviepy.editor import VideoClip, AudioFileClip, CompositeAudioClip, concatenate_videoclips
 from core.audio_fx import generate_bgm
 
+
 async def _edge_tts_once(text: str, voice: str, rate: str, out_path: str):
     communicate = edge_tts.Communicate(text, voice, rate=rate)
     await communicate.save(out_path)
 
+
 def _generate_tts_audio(text: str, voice: str, rate: str, out_path: str):
-    voices_to_try = [voice, "hi-IN-SwaraNeural" if voice == "hi-IN-MadhurNeural" else "hi-IN-MadhurNeural"]
+    voices_to_try = [
+        voice,
+        "hi-IN-SwaraNeural" if voice == "hi-IN-MadhurNeural" else "hi-IN-MadhurNeural",
+    ]
     last_err = None
 
     for v in voices_to_try:
@@ -30,7 +35,7 @@ def _generate_tts_audio(text: str, voice: str, rate: str, out_path: str):
                     return
             except Exception as e:
                 last_err = e
-                print(f"Edge-TTS ({v}) attempt {attempt+1} failed: {e}")
+                print(f"Edge-TTS ({v}) attempt {attempt + 1} failed: {e}")
                 time.sleep(2 + attempt * 2)
 
     try:
@@ -44,6 +49,7 @@ def _generate_tts_audio(text: str, voice: str, rate: str, out_path: str):
         print(f"gTTS fallback failed: {g_err}")
 
     raise RuntimeError(f"All TTS providers failed: {last_err}")
+
 
 def _load_font(size: int):
     candidates = [
@@ -63,19 +69,23 @@ def _load_font(size: int):
     dl_font = "/tmp/fonts/NotoSansDevanagari-Bold.ttf"
     if not os.path.exists(dl_font):
         try:
-            r = requests.get(
-                "[https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Bold.ttf](https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Bold.ttf)",
-                timeout=30
+            font_url = (
+                "https://"
+                + "github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/"
+                + "NotoSansDevanagari/NotoSansDevanagari-Bold.ttf"
             )
+            r = requests.get(font_url, timeout=30)
             if r.status_code == 200 and len(r.content) > 10000:
                 with open(dl_font, "wb") as f:
                     f.write(r.content)
         except Exception as e:
             print(f"Font download failed: {e}")
+
     if os.path.exists(dl_font):
         return ImageFont.truetype(dl_font, size)
 
     return ImageFont.load_default()
+
 
 def _load_badge_font(size: int):
     badge_paths = [
@@ -86,6 +96,7 @@ def _load_badge_font(size: int):
         if os.path.exists(fp):
             return ImageFont.truetype(fp, size)
     return ImageFont.load_default()
+
 
 def _wrap_text(text: str, draw: ImageDraw.Draw, font, max_width: int):
     words = text.split()
@@ -103,6 +114,7 @@ def _wrap_text(text: str, draw: ImageDraw.Draw, font, max_width: int):
         lines.append(cur)
     return "\n".join(lines[-2:])
 
+
 def _create_vignette(width: int, height: int, strength: int = 165) -> Image.Image:
     y, x = np.ogrid[:height, :width]
     cx, cy = width / 2.0, height / 2.0
@@ -112,15 +124,17 @@ def _create_vignette(width: int, height: int, strength: int = 165) -> Image.Imag
     vig[:, :, 3] = alpha
     return Image.fromarray(vig, mode="RGBA")
 
+
 def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, prev_img=None) -> Image.Image:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     clean_prompt = urllib.parse.quote(prompt[:260])
+    base_api = "https://" + "image.pollinations.ai/prompt/"
 
     attempts = [
-        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){clean_prompt}?width=768&height=1344&nologo=true&model=flux&seed={seed}",
-        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){clean_prompt}?width=768&height=1344&nologo=true&model=turbo&seed={seed+17}",
-        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){clean_prompt}?width=768&height=1344&nologo=true&seed={seed+31}",
-        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){clean_prompt}?width={width}&height={height}&nologo=true&model=flux&seed={seed+47}",
+        f"{base_api}{clean_prompt}?width=768&height=1344&nologo=true&model=flux&seed={seed}",
+        f"{base_api}{clean_prompt}?width=768&height=1344&nologo=true&model=turbo&seed={seed + 17}",
+        f"{base_api}{clean_prompt}?width=768&height=1344&nologo=true&seed={seed + 31}",
+        f"{base_api}{clean_prompt}?width={width}&height={height}&nologo=true&model=flux&seed={seed + 47}",
     ]
 
     for idx, url in enumerate(attempts):
@@ -129,18 +143,21 @@ def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, prev_img
             if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image/"):
                 img = Image.open(BytesIO(resp.content)).convert("RGBA")
                 if img.size[0] > 200:
+                    print(f"Scene image generated on attempt {idx + 1}")
                     return img.resize((width, height), Image.Resampling.LANCZOS)
         except Exception as e:
-            print(f"Image attempt {idx+1} failed: {e}")
+            print(f"Image attempt {idx + 1} failed: {e}")
         time.sleep(6 + idx * 2)
 
     if prev_img is not None:
+        print("Reusing mirrored/cropped previous scene image")
         mirrored = ImageOps.mirror(prev_img)
         w, h = mirrored.size
         cropped = mirrored.crop((int(w * 0.12), int(h * 0.12), int(w * 0.88), int(h * 0.88)))
         return cropped.resize((width, height), Image.Resampling.LANCZOS)
 
     raise RuntimeError(f"Could not generate initial scene image for prompt: {prompt[:80]}")
+
 
 def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> str:
     os.makedirs(work_dir, exist_ok=True)
@@ -181,12 +198,12 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
             "start": elapsed_time,
             "end": elapsed_time + duration,
             "mood": mood,
-            "scene_type": scene_type
+            "scene_type": scene_type,
         })
         elapsed_time += duration
 
         hop = int(sr / 24)
-        amps = [float(np.max(np.abs(y[i:i+hop]))) for i in range(0, len(y), hop)]
+        amps = [float(np.max(np.abs(y[i:i + hop]))) for i in range(0, len(y), hop)]
         max_amp = max(amps) if amps and max(amps) > 0 else 1.0
 
         raw_img = _fetch_scene_image(scene["image_prompt"], width, height, idx + 101, prev_img=last_good_img)
@@ -201,7 +218,16 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
 
         subtitle_text = scene.get("subtitle", scene["narration"])
 
-        def make_frame(t, bg=base_img, dur=duration, amp_list=amps, m_amp=max_amp, sub=subtitle_text, s_idx=idx, s_type=scene_type):
+        def make_frame(
+            t,
+            bg=base_img,
+            dur=duration,
+            amp_list=amps,
+            m_amp=max_amp,
+            sub=subtitle_text,
+            s_idx=idx,
+            s_type=scene_type,
+        ):
             f_idx = min(int(t * 24), len(amp_list) - 1) if amp_list else 0
             loudness = (amp_list[f_idx] / m_amp) if amp_list else 0.0
             progress = t / max(dur, 0.1)
@@ -249,7 +275,11 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
             pad = 20
             box_bg = (10, 10, 15, 195) if category == "horror" else (20, 30, 70, 185)
             txt_color = (245, 245, 250, 255) if category == "horror" else (255, 230, 80, 255)
-            draw.rounded_rectangle([tx - pad, ty - pad, tx + tw + pad, ty + th + pad], radius=16, fill=box_bg)
+            draw.rounded_rectangle(
+                [tx - pad, ty - pad, tx + tw + pad, ty + th + pad],
+                radius=16,
+                fill=box_bg,
+            )
             draw.multiline_text((tx, ty), wrapped, font=font, fill=txt_color, align="center")
 
             if category == "horror":
@@ -258,7 +288,11 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
                 bw, bh = bb[2] - bb[0], bb[3] - bb[1]
                 bx = (width - bw) // 2
                 by = int(height * 0.89)
-                draw.rounded_rectangle([bx - 24, by - 10, bx + bw + 24, by + bh + 14], radius=14, fill=(245, 245, 245, 235))
+                draw.rounded_rectangle(
+                    [bx - 24, by - 10, bx + bw + 24, by + bh + 14],
+                    radius=14,
+                    fill=(245, 245, 245, 235),
+                )
                 draw.text((bx, by), badge_text, font=badge_font, fill=(15, 15, 20, 255))
 
             if t < 0.35:
@@ -284,12 +318,28 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
 
     if fmt == "short" and full_video.duration > 58.5:
         speed = full_video.duration / 57.5
-        subprocess.run([
-            "ffmpeg", "-y", "-i", raw_output,
-            "-filter_complex", f"[0:v]setpts={1.0/speed:.4f}*PTS[v];[0:a]atempo={min(speed, 1.5):.4f}[a]",
-            "-map", "[v]", "-map", "[a]",
-            "-c:v", "libx264", "-preset", "fast", "-c:a", "aac", output_path
-        ], check=True)
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                raw_output,
+                "-filter_complex",
+                f"[0:v]setpts={1.0 / speed:.4f}*PTS[v];[0:a]atempo={min(speed, 1.5):.4f}[a]",
+                "-map",
+                "[v]",
+                "-map",
+                "[a]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-c:a",
+                "aac",
+                output_path,
+            ],
+            check=True,
+        )
         return output_path
 
     return raw_output
