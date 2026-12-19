@@ -4,16 +4,13 @@ import time
 import math
 import asyncio
 import subprocess
-import urllib.parse
-import requests
 import numpy as np
 import librosa
 import edge_tts
-from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageOps
 from moviepy.editor import VideoClip, AudioFileClip, CompositeAudioClip, concatenate_videoclips
 from core.audio_fx import generate_bgm
-from media_router import build_consistent_prompt, generate_image_with_fallback, generate_video_clip
+from media_router import build_consistent_prompt, generate_image_with_fallback
 
 
 async def _edge_tts_once(text: str, voice: str, rate: str, out_path: str):
@@ -70,6 +67,7 @@ def _load_font(size: int):
     dl_font = "/tmp/fonts/NotoSansDevanagari-Bold.ttf"
     if not os.path.exists(dl_font):
         try:
+            import requests
             font_url = (
                 "https://"
                 + "github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/"
@@ -126,29 +124,28 @@ def _create_vignette(width: int, height: int, strength: int = 165) -> Image.Imag
     return Image.fromarray(vig, mode="RGBA")
 
 
-def _fetch_scene_image(prompt: str, width: int, height: int, seed: int, prev_img=None) -> Image.Image:
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    clean_prompt = urllib.parse.quote(prompt[:260])
-    base_api = "https://" + "image.pollinations.ai/prompt/"
-
-    attempts = [
-        f"{base_api}{clean_prompt}?width=768&height=1344&nologo=true&model=flux&seed={seed}",
-        f"{base_api}{clean_prompt}?width=768&height=1344&nologo=true&model=turbo&seed={seed + 17}",
-        f"{base_api}{clean_prompt}?width=768&height=1344&nologo=true&seed={seed + 31}",
-        f"{base_api}{clean_prompt}?width={width}&height={height}&nologo=true&model=flux&seed={seed + 47}",
-    ]
-
-    for idx, url in enumerate(attempts):
-        try:
-            resp = requests.get(url, headers=headers, timeout=90)
-            if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image/"):
-                img = Image.open(BytesIO(resp.content)).convert("RGBA")
-                if img.size[0] > 200:
-                    print(f"Scene image generated on attempt {idx + 1}")
-                    return img.resize((width, height), Image.Resampling.LANCZOS)
-        except Exception as e:
-            print(f"Image attempt {idx + 1} failed: {e}")
-        time.sleep(6 + idx * 2)
+def _fetch_scene_image(
+    prompt: str,
+    width: int,
+    height: int,
+    seed: int,
+    fmt: str,
+    out_path: str,
+    prev_img=None,
+) -> Image.Image:
+    try:
+        provider = generate_image_with_fallback(
+            prompt=prompt,
+            out_path=out_path,
+            seed=seed,
+            format_type=fmt,
+        )
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 3000:
+            img = Image.open(out_path).convert("RGBA")
+            print(f"Scene image generated via {provider} ({fmt})")
+            return img.resize((width, height), Image.Resampling.LANCZOS)
+    except Exception as e:
+        print(f"media_router failed: {e}")
 
     if prev_img is not None:
         print("Reusing mirrored/cropped previous scene image")
@@ -169,6 +166,16 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
     badge_font = _load_badge_font(34 if fmt == "short" else 30)
     vignette_overlay = _create_vignette(width, height, 175 if category == "horror" else 85)
 
+    # Consistency fields from updated script_gen.py
+    base_seed = int(script_data.get("seed", 44219))
+    style_lock = script_data.get(
+        "style_lock",
+        "Photorealistic dark cinema horror photography, moody moonlight, eerie fog, no text"
+        if category == "horror"
+        else "3D Pixar-style colorful animated illustration, warm lighting, no text",
+    )
+    character_bible = script_data.get("character_bible", {})
+
     rng = np.random.default_rng(42)
     num_particles = 28
     px = rng.uniform(0, width, num_particles)
@@ -184,6 +191,7 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
 
     for idx, scene in enumerate(script_data["scenes"]):
         aud_path = os.path.join(work_dir, f"aud_{idx}.mp3")
+        img_path = os.path.join(work_dir, f"img_{idx}.png")
 
         _generate_tts_audio(scene["narration"], voice, rate, aud_path)
         y, sr = librosa.load(aud_path, sr=22050)
@@ -207,7 +215,21 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
         amps = [float(np.max(np.abs(y[i:i + hop]))) for i in range(0, len(y), hop)]
         max_amp = max(amps) if amps and max(amps) > 0 else 1.0
 
-        raw_img = _fetch_scene_image(scene["image_prompt"], width, height, idx + 101, prev_img=last_good_img)
+        # Consistent prompt builder (Character Bible + Style Lock + Scene)
+        active_chars = scene.get("characters", [])
+        consistent_prompt = build_consistent_prompt(
+            scene["image_prompt"], style_lock, character_bible, active_chars
+        )
+
+        raw_img = _fetch_scene_image(
+            prompt=consistent_prompt,
+            width=width,
+            height=height,
+            seed=base_seed + idx,
+            fmt=fmt,
+            out_path=img_path,
+            prev_img=last_good_img,
+        )
         last_good_img = raw_img.copy()
 
         if category == "horror":
@@ -215,7 +237,7 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
             raw_img = ImageEnhance.Color(raw_img).enhance(0.80)
 
         base_img = raw_img.resize((int(width * 1.25), int(height * 1.25)))
-        time.sleep(5)
+        time.sleep(2)
 
         subtitle_text = scene.get("subtitle", scene["narration"])
 
