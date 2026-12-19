@@ -208,6 +208,7 @@ def build_video(script_data: dict, category: str, fmt: str, work_dir: str) -> st
             "end": elapsed_time + duration,
             "mood": mood,
             "scene_type": scene_type,
+            "sfx": scene.get("sfx", "none"),
         })
         elapsed_time += duration
 
