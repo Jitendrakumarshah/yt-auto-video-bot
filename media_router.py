@@ -6,6 +6,23 @@ import subprocess
 import requests
 from pathlib import Path
 
+def build_consistent_prompt(scene_prompt: str, style_lock: str, character_bible: dict, active_chars: list) -> str:
+    """Combines scene action, active character descriptions, and locked visual style for consistency."""
+    char_parts = []
+    if isinstance(character_bible, dict) and isinstance(active_chars, list):
+        for key in active_chars:
+            desc = character_bible.get(key)
+            if desc:
+                char_parts.append(f"{key}: {desc}")
+
+    parts = [scene_prompt.strip()]
+    if char_parts:
+        parts.append("Characters: " + "; ".join(char_parts))
+    if style_lock:
+        parts.append(style_lock.strip())
+
+    return ", ".join(p for p in parts if p)
+
 def _get_dims(format_type: str = "long"):
     return (720, 1280) if format_type == "short" else (1280, 720)
 
