@@ -13,6 +13,7 @@ from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageOps
 from moviepy.editor import VideoClip, AudioFileClip, CompositeAudioClip, concatenate_videoclips
 from core.audio_fx import generate_bgm
+from media_router import build_consistent_prompt, generate_image_with_fallback, generate_video_clip
 
 
 async def _edge_tts_once(text: str, voice: str, rate: str, out_path: str):
